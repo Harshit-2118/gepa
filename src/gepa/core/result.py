@@ -38,9 +38,15 @@ class GEPAResult(Generic[RolloutOutput, DataId]):
 
     Serialization:
         ``to_dict()`` / ``from_dict()`` for JSON-safe round-tripping of the
-        candidate pool and GEPA-core fields. ``eval_log``, ``metadata``, and
-        ``eval_server_calls`` are runtime conveniences and are omitted so the
-        JSON contract stays byte-stable.
+        candidate pool and GEPA-core fields. Schema 3 stores validation-ID
+        mappings as key/value lists so JSON preserves integer, string and
+        tuple IDs. All-string validation IDs retain the schema 2 wire format;
+        schema 3 is written only when a non-string key requires it.
+        Older schema 0-2 payloads remain readable; readers using those older
+        implementations cannot read schema 3.
+        ``eval_log``, ``metadata``, and ``eval_server_calls`` are runtime
+        conveniences and are omitted to keep snapshots stable within a schema
+        version.
 
     Example::
 
@@ -85,7 +91,7 @@ class GEPAResult(Generic[RolloutOutput, DataId]):
     # ``total_metric_calls``, which is GEPA core's own counter.
     eval_server_calls: int | None = None
 
-    _VALIDATION_SCHEMA_VERSION: ClassVar[int] = 2
+    _VALIDATION_SCHEMA_VERSION: ClassVar[int] = 3
 
     # -------- Convenience properties --------
     @property
@@ -171,16 +177,33 @@ class GEPAResult(Generic[RolloutOutput, DataId]):
 
     def to_dict(self) -> dict[str, Any]:
         cands = [dict(cand.items()) for cand in self.candidates]
+        # Preserve the exact old representation when JSON object keys are
+        # already lossless. For mixed or non-string keys, use schema 3.
+        has_typed_ids = any(
+            not isinstance(val_id, str)
+            for mapping in (
+                *self.val_subscores,
+                self.per_val_instance_best_candidates,
+                self.best_outputs_valset or {},
+            )
+            for val_id in mapping
+        )
+        if has_typed_ids:
+            val_subscores = [list(scores.items()) for scores in self.val_subscores]
+            best_outputs = list(self.best_outputs_valset.items()) if self.best_outputs_valset is not None else None
+            best_candidates = [(val_id, list(front)) for val_id, front in self.per_val_instance_best_candidates.items()]
+        else:
+            val_subscores = self.val_subscores
+            best_outputs = self.best_outputs_valset
+            best_candidates = {val_id: list(front) for val_id, front in self.per_val_instance_best_candidates.items()}
 
         return {
             "candidates": cands,
             "parents": self.parents,
             "val_aggregate_scores": self.val_aggregate_scores,
-            "val_subscores": self.val_subscores,
-            "best_outputs_valset": self.best_outputs_valset,
-            "per_val_instance_best_candidates": {
-                val_id: list(front) for val_id, front in self.per_val_instance_best_candidates.items()
-            },
+            "val_subscores": val_subscores,
+            "best_outputs_valset": best_outputs,
+            "per_val_instance_best_candidates": best_candidates,
             "val_aggregate_subscores": self.val_aggregate_subscores,
             "per_objective_best_candidates": (
                 {k: list(v) for k, v in self.per_objective_best_candidates.items()}
@@ -195,7 +218,7 @@ class GEPAResult(Generic[RolloutOutput, DataId]):
             "seed": self.seed,
             "_str_candidate_key": self._str_candidate_key,
             "best_idx": self.best_idx,
-            "validation_schema_version": GEPAResult._VALIDATION_SCHEMA_VERSION,
+            "validation_schema_version": GEPAResult._VALIDATION_SCHEMA_VERSION if has_typed_ids else 2,
         }
 
     @staticmethod
@@ -210,7 +233,33 @@ class GEPAResult(Generic[RolloutOutput, DataId]):
         if version <= 1:
             return GEPAResult._migrate_from_dict_v0(d)
 
-        return GEPAResult._from_dict_v2(d)
+        if version == 2:
+            return GEPAResult._from_dict_v2(d)
+        return GEPAResult._from_dict_v3(d)
+
+    @staticmethod
+    def _from_dict_v3(d: dict[str, Any]) -> "GEPAResult[RolloutOutput, DataId]":
+        # JSON object keys are always strings. Key/value lists retain integer
+        # IDs, and allow explicit reconstruction of tuple IDs from JSON arrays.
+        def restore_id(value: Any) -> Any:
+            if isinstance(value, list):
+                return tuple(restore_id(item) for item in value)
+            return value
+
+        def restore_mapping(items: list[tuple[Any, Any]]) -> dict[Any, Any]:
+            return {restore_id(val_id): value for val_id, value in items}
+
+        best_outputs_valset = d.get("best_outputs_valset")
+        return GEPAResult._from_dict_v2(
+            {
+                **d,
+                "val_subscores": [restore_mapping(scores) for scores in d.get("val_subscores", [])],
+                "per_val_instance_best_candidates": restore_mapping(d.get("per_val_instance_best_candidates", [])),
+                "best_outputs_valset": (
+                    restore_mapping(best_outputs_valset) if best_outputs_valset is not None else None
+                ),
+            }
+        )
 
     @staticmethod
     def _common_kwargs_from_dict(d: dict[str, Any]) -> dict[str, Any]:

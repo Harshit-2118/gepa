@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from gepa.core.result import GEPAResult
@@ -171,3 +173,113 @@ def test_string_candidate_snapshot_keeps_original_best_text():
 
     assert result.best_candidate == "seed"
     assert result.to_dict()["candidates"] == [{"current_candidate": "seed"}]
+
+
+@pytest.mark.parametrize("data_ids", [(0, 1), ("0", "1"), (0, "0"), (("split", 0), ("split", 1))])
+def test_result_json_roundtrip_preserves_validation_ids(data_ids):
+    # Use the same validation-id data model as actual optimization states.
+    first_id, second_id = data_ids
+    result = GEPAResult(
+        candidates=[{"prompt": "seed"}, {"prompt": "next"}],
+        parents=[[None], [0]],
+        val_aggregate_scores=[0.5, 0.75],
+        val_subscores=[{first_id: 0.25, second_id: 0.75}, {first_id: 0.5, second_id: 1}],
+        per_val_instance_best_candidates={first_id: {1}, second_id: {0, 1}},
+        discovery_eval_counts=[2, 5],
+        best_outputs_valset={
+            first_id: [(1, {"answer": "first"})],
+            second_id: [(0, {"answer": "seed"}), (1, {"answer": "next"})],
+        },
+        val_aggregate_subscores=[{"quality": 0.5}, {"quality": 0.75}],
+        per_objective_best_candidates={"quality": {1}},
+        objective_pareto_front={"quality": 0.75},
+        total_metric_calls=7,
+        num_full_val_evals=2,
+        seed=7,
+    )
+
+    # Direct and actual JSON round trips must preserve example-key identity.
+    assert GEPAResult.from_dict(result.to_dict()) == result
+    restored = GEPAResult.from_dict(json.loads(json.dumps(result.to_dict())))
+    assert restored == result
+    assert restored.val_subscores[0][first_id] == 0.25
+    assert restored.best_outputs_valset[second_id] == result.best_outputs_valset[second_id]
+
+
+@pytest.mark.parametrize("track_best_outputs", [True, False])
+def test_result_json_roundtrip_preserves_default_loader_ids(track_best_outputs):
+    from gepa.core.data_loader import ListDataLoader
+
+    ids = ListDataLoader(["first", "second"]).all_ids()
+    state = GEPAState(
+        {"prompt": "seed"},
+        ValsetEvaluation(
+            outputs_by_val_id={i: str(i) for i in ids},
+            scores_by_val_id={0: 0.5, 1: 0.75},
+            objective_scores_by_val_id=None,
+        ),
+        track_best_outputs=track_best_outputs,
+    )
+    original = GEPAResult.from_state(state)
+
+    restored = GEPAResult.from_dict(json.loads(json.dumps(original.to_dict())))
+    assert restored == original
+    assert restored.val_subscores[0][ids[0]] == 0.5
+
+
+def test_result_reads_legacy_v2_mapping_payload_without_guessing_id_types():
+    payload = {
+        "validation_schema_version": 2,
+        "candidates": [{"prompt": "seed"}],
+        "parents": [[None]],
+        "val_aggregate_scores": [0.5],
+        "val_subscores": [{0: 0.5, "0": 0.25}],
+        "per_val_instance_best_candidates": {0: [0], "0": [1]},
+        "discovery_eval_counts": [2],
+        "best_outputs_valset": {0: [(0, "integer")], "0": [(0, "text")]},
+    }
+
+    restored = GEPAResult.from_dict(payload)
+    assert restored.val_subscores == [{0: 0.5, "0": 0.25}]
+    assert restored.per_val_instance_best_candidates == {0: {0}, "0": {1}}
+    assert restored.best_outputs_valset == {0: [(0, "integer")], "0": [(0, "text")]}
+    # v2 JSON files cannot disambiguate formerly numeric and string keys.
+    text_only = GEPAResult.from_dict(json.loads(json.dumps(payload)))
+    assert text_only.val_subscores == [{"0": 0.25}]
+
+
+def test_result_json_roundtrip_preserves_empty_and_disabled_outputs():
+    for best_outputs in ({}, None):
+        original = GEPAResult(
+            candidates=[{"prompt": "seed"}],
+            parents=[[None]],
+            val_aggregate_scores=[0.0],
+            val_subscores=[{}],
+            per_val_instance_best_candidates={},
+            discovery_eval_counts=[0],
+            best_outputs_valset=best_outputs,
+        )
+        assert GEPAResult.from_dict(json.loads(json.dumps(original.to_dict()))) == original
+
+
+def test_result_rejects_unknown_future_validation_schema():
+    with pytest.raises(ValueError, match="Unsupported GEPAResult validation schema version"):
+        GEPAResult.from_dict({"validation_schema_version": GEPAResult._VALIDATION_SCHEMA_VERSION + 1})
+
+
+def test_result_writes_legacy_v2_format_for_all_string_ids():
+    result = GEPAResult(
+        candidates=[{"prompt": "seed"}],
+        parents=[[None]],
+        val_aggregate_scores=[0.5],
+        val_subscores=[{"0001": 0.5}],
+        per_val_instance_best_candidates={"0001": {0}},
+        discovery_eval_counts=[1],
+        best_outputs_valset={"0001": [(0, "answer")]},
+    )
+    serialized = result.to_dict()
+    assert serialized["validation_schema_version"] == 2
+    assert serialized["val_subscores"] == [{"0001": 0.5}]
+    assert serialized["per_val_instance_best_candidates"] == {"0001": [0]}
+    assert serialized["best_outputs_valset"] == {"0001": [(0, "answer")]}
+    assert GEPAResult.from_dict(json.loads(json.dumps(serialized))) == result
